@@ -8,9 +8,17 @@ static QueueHandle_t xQueueFrameO = NULL;
 static TaskHandle_t cameraTaskHandle = NULL;
 
 static void task_process_handler(void *arg) {
+  uint32_t n = 0, t_last = 0;
   while (true) {
     camera_fb_t *frame = esp_camera_fb_get();
     if (frame) {
+      n++;
+      if (n % 30 == 0) {
+        uint32_t now = micros();
+        float fps = (t_last == 0) ? 0.0f : 30.0f * 1e6f / (float)(now - t_last);
+        t_last = now;
+        Serial.printf("[CAP] fps=%.1f\n", fps);
+      }
       xQueueSend(xQueueFrameO, &frame, portMAX_DELAY);
       // xQueueOverwrite(xQueueFrameO, &frame);
     }
@@ -25,7 +33,7 @@ void camera_stop() {
   }
 }
 
-void register_camera(const pixformat_t pixel_fromat,
+esp_err_t register_camera(const pixformat_t pixel_fromat,
                      const framesize_t frame_size, const uint8_t fb_count,
                      const QueueHandle_t frame_o, const int vflip,
                      const int hflip, const int d0, const int d1, const int d2,
@@ -89,7 +97,7 @@ void register_camera(const pixformat_t pixel_fromat,
   esp_err_t err = esp_camera_init(&config);
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "Camera init failed with error 0x%x", err);
-    return;
+    return err;
   }
 
   sensor_t *s = esp_camera_sensor_get();
@@ -107,7 +115,21 @@ void register_camera(const pixformat_t pixel_fromat,
   s->set_sharpness(s, settingsGetCameraSharpness());
   s->set_contrast(s, settingsGetCameraContrast());
 
+#if defined(ESP32_S3_CAM)
+  // The stored image tuning targets the OV3660 and gives a green cast on the
+  // GC2145 used by the ESP32-S3 CAM, so keep it neutral and let AWB settle.
+  if (s->id.PID == 0x2145) {
+    s->set_brightness(s, 0);
+    s->set_contrast(s, 0);
+    s->set_saturation(s, 0);
+    s->set_sharpness(s, 0);
+    s->set_whitebal(s, 1);
+    s->set_awb_gain(s, 1);
+  }
+#endif
+
   xQueueFrameO = frame_o;
   xTaskCreatePinnedToCore(task_process_handler, TAG, 1 * 1024, NULL, 5,
                           &cameraTaskHandle, 1);
+  return ESP_OK;
 }

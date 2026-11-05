@@ -35,9 +35,10 @@
 #include "log.h"
 // https://github.com/espressif/arduino-esp32/blob/master/libraries/ESP32/examples/ResetReason/ResetReason.ino
 
-/* Select development board */
+/* Select development board: ESP32-CAM (default) or ESP32-S3 CAM (-DESP32_S3_CAM) */
+#if !defined(ESP32_CAM) && !defined(ESP32_S3_CAM)
 #define ESP32_CAM
-// #define ESP32_S3_CAM
+#endif
 #include "pins.h" // after define development board
 
 /* ----------------------- Configuration -------------------------------- */
@@ -94,10 +95,12 @@ void setup() {
 
   // WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0); // disable brownout detector
 
-  ledBegin(CAMERA_PIN_LED);          // init status_led
-  LED_STATUS_DISCONNECTED();         // turn on status_led
+  ledBegin(CAMERA_PIN_LED);  // init status_led
+  LED_STATUS_DISCONNECTED(); // turn on status_led
+#if CAMERA_PIN_FLASH >= 0
   pinMode(CAMERA_PIN_FLASH, OUTPUT); // init flash lamp
   digitalWrite(CAMERA_PIN_FLASH, 0); // 0:turn off flash lamp
+#endif
 
   wifiConnectAp(settingsGetApSsid(), settingsGetApPassword(),
                 settingsGetApChannel());
@@ -215,16 +218,37 @@ String serialRead() {
   return buf;
 }
 
-void cameraInit() {
-  xQueueHttpFrame = xQueueCreate(2, 2 * sizeof(camera_fb_t *));
-  pixformat_t pixel_format = PIXFORMAT_JPEG;
-  register_camera(
+static esp_err_t cameraStart(pixformat_t pixel_format) {
+  return register_camera(
       pixel_format, FRAMESIZE, FB_COUNT, xQueueHttpFrame,
       settingsGetCameraVerticalFlip(), settingsGetCameraHorizontalMirror(),
       CAMERA_PIN_Y2, CAMERA_PIN_Y3, CAMERA_PIN_Y4, CAMERA_PIN_Y5, CAMERA_PIN_Y6,
       CAMERA_PIN_Y7, CAMERA_PIN_Y8, CAMERA_PIN_Y9, CAMERA_PIN_XCLK,
       CAMERA_PIN_PCLK, CAMERA_PIN_VSYNC, CAMERA_PIN_HREF, CAMERA_PIN_SIOD,
       CAMERA_PIN_SIOC, CAMERA_PIN_PWDN, CAMERA_PIN_RESET);
+}
+
+void cameraInit() {
+  xQueueHttpFrame = xQueueCreate(2, 2 * sizeof(camera_fb_t *));
+#if defined(ESP32_S3_CAM)
+  // GC2145 and other raw sensors have no JPEG engine: capture YUV422 and let
+  // esp_new_jpeg encode it in camera_server.cpp.
+  esp_err_t err = cameraStart(PIXFORMAT_YUV422);
+#else
+  // OV2640 / OV3660 output JPEG directly from the sensor.
+  esp_err_t err = cameraStart(PIXFORMAT_JPEG);
+  if (err != ESP_OK) {
+    // Raw sensors (e.g. GC2145) cannot output JPEG: fall back to YUV422 and
+    // encode with esp_new_jpeg in camera_server.cpp.
+    info("sensor has no JPEG engine, retrying with RGB565 + esp_new_jpeg");
+    esp_camera_deinit();
+    err = cameraStart(PIXFORMAT_RGB565);
+  }
+#endif
+  if (err != ESP_OK) {
+    error("camera init failed");
+    return;
+  }
   register_httpd(xQueueHttpFrame, NULL, true);
   isCameraStarted = true;
   log_i("Free PSRAM: %d", ESP.getFreePsram());
