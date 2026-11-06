@@ -228,22 +228,41 @@ static esp_err_t cameraStart(pixformat_t pixel_format, framesize_t frame_size) {
       CAMERA_PIN_SIOC, CAMERA_PIN_PWDN, CAMERA_PIN_RESET);
 }
 
+static bool cameraUnsupported = false;
+
 void cameraInit() {
+  if (cameraUnsupported) {
+    return;  // already reported once, do not retry on every loop
+  }
   xQueueHttpFrame = xQueueCreate(2, 2 * sizeof(camera_fb_t *));
 #if defined(ESP32_S3_CAM)
   // GC2145 and other raw sensors have no JPEG engine: capture YUV422 and let
   // esp_new_jpeg encode it in camera_server.cpp.
   esp_err_t err = cameraStart(PIXFORMAT_YUV422, FRAMESIZE);
 #else
-  // JPEG-capable sensors (OV2640 / OV3660 / OV5640) stream JPEG directly, which
-  // is the fastest path. Raw sensors (GC2145) cannot: deinit and re-init as
-  // RGB565, then esp_new_jpeg encodes in camera_server.cpp. On the classic
-  // ESP32 only QVGA leaves enough CPU headroom for that.
+  // The classic ESP32 only supports sensors with a built-in JPEG engine
+  // (OV2640 / OV3660 / OV5640): they stream JPEG straight from the sensor.
   esp_err_t err = cameraStart(PIXFORMAT_JPEG, FRAMESIZE);
   if (err != ESP_OK) {
-    info("sensor has no JPEG engine, using RGB565 + esp_new_jpeg at QVGA");
+    // Raw sensor (e.g. GC2145). Probe once so the log can name it, then refuse
+    // to stream: software JPEG encoding on the classic ESP32 panics in the
+    // PSRAM frame-buffer path.
     esp_camera_deinit();
-    err = cameraStart(PIXFORMAT_RGB565, FRAMESIZE_QVGA);
+    sensor_t *probe = NULL;
+    if (cameraStart(PIXFORMAT_RGB565, FRAMESIZE_QVGA) == ESP_OK) {
+      probe = esp_camera_sensor_get();
+    }
+    uint16_t pid = probe ? probe->id.PID : 0;
+    esp_camera_deinit();
+    Serial.printf("[CAM_E] unsupported camera sensor pid=0x%04X\n", pid);
+    if (pid == 0x2145) {
+      error("GC2145 is not supported on the classic ESP32: use a JPEG sensor (OV2640/OV3660) or the ESP32-S3 board");
+    } else {
+      error("sensor has no JPEG engine: use a JPEG sensor (OV2640/OV3660) or the ESP32-S3 board");
+    }
+    LED_STATUS_ERROR();
+    cameraUnsupported = true;
+    return;
   }
 #endif
   if (err != ESP_OK) {
