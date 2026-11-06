@@ -18,6 +18,17 @@ python tools/file_to_c_gz.py
 
 It will update `ai-camera-firmware/www` folder
 
+## ESP32-S3 CAM (experimental)
+
+This branch adds an ESP32-S3 CAM build with raw-sensor (GC2145) support through
+Espressif's `esp_new_jpeg`, while the classic ESP32-CAM keeps its sensor-JPEG
+path. See [docs/esp32-s3-cam.md](docs/esp32-s3-cam.md) for build/flash commands,
+measured numbers and known limitations.
+
+```
+pio run -e s3cam -t upload --upload-port COMx
+```
+
 ## Build binary
 
 Run command to build firmware
