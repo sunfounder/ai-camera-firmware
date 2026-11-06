@@ -218,9 +218,9 @@ String serialRead() {
   return buf;
 }
 
-static esp_err_t cameraStart(pixformat_t pixel_format) {
+static esp_err_t cameraStart(pixformat_t pixel_format, framesize_t frame_size) {
   return register_camera(
-      pixel_format, FRAMESIZE, FB_COUNT, xQueueHttpFrame,
+      pixel_format, frame_size, FB_COUNT, xQueueHttpFrame,
       settingsGetCameraVerticalFlip(), settingsGetCameraHorizontalMirror(),
       CAMERA_PIN_Y2, CAMERA_PIN_Y3, CAMERA_PIN_Y4, CAMERA_PIN_Y5, CAMERA_PIN_Y6,
       CAMERA_PIN_Y7, CAMERA_PIN_Y8, CAMERA_PIN_Y9, CAMERA_PIN_XCLK,
@@ -233,22 +233,26 @@ void cameraInit() {
 #if defined(ESP32_S3_CAM)
   // GC2145 and other raw sensors have no JPEG engine: capture YUV422 and let
   // esp_new_jpeg encode it in camera_server.cpp.
-  esp_err_t err = cameraStart(PIXFORMAT_YUV422);
+  esp_err_t err = cameraStart(PIXFORMAT_YUV422, FRAMESIZE);
 #else
-  // OV2640 / OV3660 output JPEG directly from the sensor.
-  esp_err_t err = cameraStart(PIXFORMAT_JPEG);
+  // JPEG-capable sensors (OV2640 / OV3660 / OV5640) stream JPEG directly, which
+  // is the fastest path. Raw sensors (GC2145) cannot: deinit and re-init as
+  // RGB565, then esp_new_jpeg encodes in camera_server.cpp. On the classic
+  // ESP32 only QVGA leaves enough CPU headroom for that.
+  esp_err_t err = cameraStart(PIXFORMAT_JPEG, FRAMESIZE);
   if (err != ESP_OK) {
-    // Raw sensors (e.g. GC2145) cannot output JPEG: fall back to YUV422 and
-    // encode with esp_new_jpeg in camera_server.cpp.
-    info("sensor has no JPEG engine, retrying with RGB565 + esp_new_jpeg");
+    info("sensor has no JPEG engine, using RGB565 + esp_new_jpeg at QVGA");
     esp_camera_deinit();
-    err = cameraStart(PIXFORMAT_RGB565);
+    err = cameraStart(PIXFORMAT_RGB565, FRAMESIZE_QVGA);
   }
 #endif
   if (err != ESP_OK) {
     error("camera init failed");
     return;
   }
+  sensor_t *s = esp_camera_sensor_get();
+  uint16_t pid = s ? s->id.PID : 0;
+  info("sensor pid: 0x", String(pid, HEX));
   register_httpd(xQueueHttpFrame, NULL, true);
   isCameraStarted = true;
   log_i("Free PSRAM: %d", ESP.getFreePsram());
