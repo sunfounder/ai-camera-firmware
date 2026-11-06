@@ -85,6 +85,7 @@ esp_err_t register_camera(const pixformat_t pixel_fromat,
   config.fb_location = CAMERA_FB_IN_PSRAM;
   config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
 
+
 #if CONFIG_IDF_TARGET_ESP32S3
   config.fb_count = 2;
 #endif

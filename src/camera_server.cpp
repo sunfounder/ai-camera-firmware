@@ -38,6 +38,24 @@ httpd_handle_t stream_httpd = NULL;
 httpd_handle_t mjpg_httpd = NULL;
 httpd_handle_t camera_httpd = NULL;
 
+typedef struct {
+  httpd_req_t *req;
+  size_t len;
+} jpg_chunking_t;
+
+static size_t jpg_encode_stream(void *arg, size_t index, const void *data,
+                                size_t len) {
+  jpg_chunking_t *j = (jpg_chunking_t *)arg;
+  if (!index) {
+    j->len = 0;
+  }
+  if (httpd_resp_send_chunk(j->req, (const char *)data, len) != ESP_OK) {
+    return 0;
+  }
+  j->len += len;
+  return len;
+}
+
 /* ---- esp_new_jpeg encoder for raw sensors such as the GC2145 ---- */
 static jpeg_enc_handle_t s_enc = NULL;
 static uint8_t *s_jpg = NULL;
@@ -153,7 +171,9 @@ static esp_err_t capture_handler(httpd_req_t *req) {
     if (frame->format == PIXFORMAT_JPEG) {
       // fb_len = frame->len;
       res = httpd_resp_send(req, (const char *)frame->buf, frame->len);
-    } else {
+    }
+#if defined(ESP32_S3_CAM)
+    else {
       uint8_t *jpg = NULL;
       int jpg_len = encode_frame(frame, &jpg);
       if (jpg_len > 0) {
@@ -163,6 +183,16 @@ static esp_err_t capture_handler(httpd_req_t *req) {
         res = ESP_FAIL;
       }
     }
+#else
+    else {
+      // The prebuilt esp_new_jpeg archive is unstable on the classic ESP32, so
+      // keep using esp32-camera's own encoder there.
+      jpg_chunking_t jchunk = {req, 0};
+      res = frame2jpg_cb(frame, 80, jpg_encode_stream, &jchunk) ? ESP_OK
+                                                                : ESP_FAIL;
+      httpd_resp_send_chunk(req, NULL, 0);
+    }
+#endif
 
     if (xQueueFrameO) {
       xQueueSend(xQueueFrameO, &frame, portMAX_DELAY);
@@ -204,7 +234,9 @@ static esp_err_t stream_handler(httpd_req_t *req) {
       if (frame->format == PIXFORMAT_JPEG) {
         _jpg_buf = frame->buf;
         _jpg_buf_len = frame->len;
-      } else {
+      }
+#if defined(ESP32_S3_CAM)
+      else {
         uint8_t *jpg = NULL;
         int t0 = (int)micros();
         int jpg_len = encode_frame(frame, &jpg);
@@ -225,6 +257,13 @@ static esp_err_t stream_handler(httpd_req_t *req) {
           }
         }
       }
+#else
+      else if (!frame2jpg(frame, 80, &_jpg_buf, &_jpg_buf_len)) {
+        // Stable path on the classic ESP32: esp32-camera's own encoder.
+        ESP_LOGE(TAG, "JPEG compression failed");
+        res = ESP_FAIL;
+      }
+#endif
     } else {
       res = ESP_FAIL;
     }
@@ -244,6 +283,12 @@ static esp_err_t stream_handler(httpd_req_t *req) {
       res = httpd_resp_send_chunk(req, (const char *)_jpg_buf, _jpg_buf_len);
     }
 
+#if !defined(ESP32_S3_CAM)
+    if (frame->format != PIXFORMAT_JPEG) {
+      free(_jpg_buf);
+      _jpg_buf = NULL;
+    }
+#endif
 
     if (xQueueFrameO) {
       xQueueSend(xQueueFrameO, &frame, portMAX_DELAY);
