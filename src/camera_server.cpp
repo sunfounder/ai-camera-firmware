@@ -61,7 +61,28 @@ static jpeg_enc_handle_t s_enc = NULL;
 static uint8_t *s_jpg = NULL;
 static size_t s_jpg_cap = 0;
 static int s_enc_w = 0, s_enc_h = 0;
+static uint8_t s_jpeg_quality = 60;  // raised/lowered by the board bring-up code
 static uint32_t s_n = 0, s_t_last = 0;  // streaming fps diagnostics
+
+static uint8_t *s_scl = NULL;   // downscaled YUV422 buffer
+static size_t s_scl_cap = 0;
+static uint8_t s_downscale = 1;
+
+void camera_server_set_downscale(uint8_t f) {
+  if (f < 1) f = 1;
+  if (f > 4) f = 4;
+  s_downscale = f;
+}
+
+void camera_server_set_jpeg_quality(uint8_t q) {
+  if (q < 10) q = 10;
+  if (q > 90) q = 90;
+  s_jpeg_quality = q;
+  if (s_enc) {  // reopen on next frame so the new quality takes effect
+    jpeg_enc_close(s_enc);
+    s_enc = NULL;
+  }
+}
 
 static bool ensure_encoder(int w, int h) {
   if (s_enc && s_enc_w == w && s_enc_h == h) {
@@ -90,7 +111,7 @@ static bool ensure_encoder(int w, int h) {
   cfg.src_type = JPEG_PIXEL_FORMAT_RGB565_BE;  // classic ESP32: RGB565 from GC2145
 #endif
   cfg.subsampling = JPEG_SUBSAMPLE_420;
-  cfg.quality = 60;
+  cfg.quality = s_jpeg_quality;
 #if defined(ESP32_S3_CAM)
   cfg.task_enable = true;
   cfg.hfm_task_priority = 5;
@@ -133,17 +154,67 @@ static const uint8_t *aligned_input(const uint8_t *in, size_t len) {
   return s_in;
 }
 
+/* Nearest-neighbour downscale of a YUV422 (YUYV) frame. The GC2145 reports
+ * cropped images for smaller sensor windows, so the board captures VGA and
+ * reduces the frame here instead. */
+static const uint8_t *downscale_yuv422(const camera_fb_t *frame, int *ow,
+                                       int *oh, size_t *olen) {
+  int w = frame->width / s_downscale;
+  int h = frame->height / s_downscale;
+  *ow = w;
+  *oh = h;
+  size_t need = (size_t)w * h * 2;
+  if (!s_scl || s_scl_cap < need) {
+    if (s_scl) {
+      free(s_scl);
+    }
+    s_scl_cap = need;
+    s_scl = (uint8_t *)heap_caps_aligned_alloc(16, s_scl_cap, MALLOC_CAP_SPIRAM);
+    if (!s_scl) {
+      s_scl = (uint8_t *)heap_caps_aligned_alloc(16, s_scl_cap, MALLOC_CAP_8BIT);
+    }
+  }
+  if (!s_scl) {
+    return NULL;
+  }
+  *olen = need;
+  const uint8_t *src = frame->buf;
+  for (int y = 0; y < h; y++) {
+    const uint8_t *srow = src + (size_t)(y * s_downscale) * frame->width * 2;
+    uint8_t *drow = s_scl + (size_t)y * w * 2;
+    // YUYV: Y0 U Y1 V - keep both chroma samples so the colours survive
+    for (int x = 0; x < w; x += 2) {
+      int sx0 = x * s_downscale;
+      int sx1 = (x + 1) * s_downscale;
+      const uint8_t *p0 = srow + (size_t)(sx0 & ~1) * 2;
+      const uint8_t *p1 = srow + (size_t)(sx1 & ~1) * 2;
+      drow[x * 2] = p0[0];      // Y0
+      drow[x * 2 + 1] = p0[1];  // U
+      drow[x * 2 + 2] = p1[2];  // Y1
+      drow[x * 2 + 3] = p1[3];  // V
+    }
+  }
+  return s_scl;
+}
+
 /* Encodes one non-JPEG frame; returns JPEG length or -1 on failure. */
 static int encode_frame(const camera_fb_t *frame, uint8_t **out) {
-  if (!ensure_encoder(frame->width, frame->height)) {
-    return -1;
+  const uint8_t *in;
+  size_t in_len = frame->len;
+  int ew = frame->width, eh = frame->height;
+  if (s_downscale > 1 && frame->format == PIXFORMAT_YUV422) {
+    in = downscale_yuv422(frame, &ew, &eh, &in_len);
+  } else {
+    in = aligned_input(frame->buf, frame->len);
   }
-  const uint8_t *in = aligned_input(frame->buf, frame->len);
   if (!in) {
     return -1;
   }
+  if (!ensure_encoder(ew, eh)) {
+    return -1;
+  }
   int out_len = 0;
-  jpeg_error_t err = jpeg_enc_process(s_enc, in, frame->len, s_jpg,
+  jpeg_error_t err = jpeg_enc_process(s_enc, in, in_len, s_jpg,
                                       (int)s_jpg_cap, &out_len);
   if (err != JPEG_ERR_OK) {
     return -1;

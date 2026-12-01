@@ -66,3 +66,38 @@ prebuilt archive matching the current chip (`lib/esp32` or `lib/esp32s3`).
 `platformio.ini`, `src/main.cpp`, `src/camera.cpp`, `src/camera_server.cpp`,
 `include/camera.h`, `include/esp_jpeg_*.h`, `components/esp_new_jpeg/`,
 `scripts/link_esp_new_jpeg.py`.
+
+## O3403V10-B1 board (branch `feat/o3403v10-s3-cam`)
+
+The production S3 board replaces the old development board. Differences that
+matter to the firmware:
+
+| Item | Old S3 board | O3403V10-B1 |
+| :-- | :-- | :-- |
+| Camera pins | see git history | XCLK 4, SIO 5/6, RST 7, PWDN 15, VSYNC 17, HREF 16, PCLK 42, D0-D7 38/40/41/39/10/9/8/18 |
+| Status LED / flash | 2 / none | IO2 / IO1 |
+| USB | UART bridge | USB-C on the native USB (IO19/IO20) |
+| Console | UART0 | USB CDC (`-DARDUINO_USB_CDC_ON_BOOT=1`) |
+
+### Streaming profile on this board
+
+The on-board sensor is a raw GC2145: it has no JPEG engine, so every frame is
+encoded in software by `esp_new_jpeg`. VGA YUV422 is 614 KB per frame and the
+encoder keeps up with only ~5 fps, so the board:
+
+1. captures the **full VGA window** - asking the GC2145 for a smaller sensor
+   window returns a cropped image, so the whole frame is captured first;
+2. downscales YUV422 2:1 in software (`camera_server_set_downscale`) to
+   320x240 - still full field of view, a quarter of the pixels to encode;
+3. encodes at quality 50 (`camera_server_set_jpeg_quality`).
+
+Both settings are exposed as small setters in `camera_server.h`, so the profile
+can be tuned without touching the encoder itself.
+
+### One code base, two environments
+
+`pio run -e esp32cam` still builds the classic ESP32-CAM firmware and
+`pio run -e s3cam` builds the S3 one. Board differences live behind
+`ESP32_S3_CAM` (`pins.h`, camera init in `main.cpp`, JPEG quality/downscale)
+and the `s3cam` build flags; the classic build keeps its sensor-JPEG path
+untouched.

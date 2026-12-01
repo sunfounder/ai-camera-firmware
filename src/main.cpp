@@ -236,8 +236,13 @@ void cameraInit() {
   }
   xQueueHttpFrame = xQueueCreate(2, 2 * sizeof(camera_fb_t *));
 #if defined(ESP32_S3_CAM)
-  // GC2145 and other raw sensors have no JPEG engine: capture YUV422 and let
-  // esp_new_jpeg encode it in camera_server.cpp.
+  // The S3 board captures YUV422 and lets esp_new_jpeg encode it: a raw sensor
+  // such as the GC2145 has no JPEG engine of its own. Capture the full VGA
+  // window (smaller sensor windows come out cropped on the GC2145) and
+  // downscale in software before encoding - the encoder is the bottleneck, so
+  // a half-size frame is both correct and quicker.
+  camera_server_set_jpeg_quality(50);
+  camera_server_set_downscale(2);
   esp_err_t err = cameraStart(PIXFORMAT_YUV422, FRAMESIZE);
 #else
   // The classic ESP32 only supports sensors with a built-in JPEG engine

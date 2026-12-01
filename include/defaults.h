@@ -33,6 +33,11 @@
 // #define FRAMESIZE FRAMESIZE_XGA // 1024x768
 // #define FRAMESIZE FRAMESIZE_HD // 1280x720
 
+/* Frame size for raw sensors (GC2145) that need software JPEG encoding:
+ * VGA YUV422 is 614 KB per frame and the encoder keeps up with ~5 fps only,
+ * so the S3 board drops to a smaller frame to stay smooth. */
+#define FRAMESIZE_RAW FRAMESIZE_HVGA  // 480x320
+
 /* Set size of fb_count */
 #define FB_COUNT 2
 
