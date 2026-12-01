@@ -218,9 +218,10 @@ String serialRead() {
   return buf;
 }
 
-static esp_err_t cameraStart(pixformat_t pixel_format, framesize_t frame_size) {
+static esp_err_t cameraStart(pixformat_t pixel_format, framesize_t frame_size,
+                            uint8_t fb_count = FB_COUNT) {
   return register_camera(
-      pixel_format, frame_size, FB_COUNT, xQueueHttpFrame,
+      pixel_format, frame_size, fb_count, xQueueHttpFrame,
       settingsGetCameraVerticalFlip(), settingsGetCameraHorizontalMirror(),
       CAMERA_PIN_Y2, CAMERA_PIN_Y3, CAMERA_PIN_Y4, CAMERA_PIN_Y5, CAMERA_PIN_Y6,
       CAMERA_PIN_Y7, CAMERA_PIN_Y8, CAMERA_PIN_Y9, CAMERA_PIN_XCLK,
@@ -242,8 +243,8 @@ void cameraInit() {
   // downscale in software before encoding - the encoder is the bottleneck, so
   // a half-size frame is both correct and quicker.
   camera_server_set_jpeg_quality(50);
-  camera_server_set_downscale(2);
-  esp_err_t err = cameraStart(PIXFORMAT_YUV422, FRAMESIZE);
+  camera_server_set_output_size(FRAMESIZE_STREAM, FRAMESIZE_STREAM_H);
+  esp_err_t err = cameraStart(PIXFORMAT_YUV422, FRAMESIZE_RAW, FB_COUNT_RAW);
 #else
   // The classic ESP32 only supports sensors with a built-in JPEG engine
   // (OV2640 / OV3660 / OV5640): they stream JPEG straight from the sensor.

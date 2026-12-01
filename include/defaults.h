@@ -36,7 +36,13 @@
 /* Frame size for raw sensors (GC2145) that need software JPEG encoding:
  * VGA YUV422 is 614 KB per frame and the encoder keeps up with ~5 fps only,
  * so the S3 board drops to a smaller frame to stay smooth. */
-#define FRAMESIZE_RAW FRAMESIZE_HVGA  // 480x320
+/* The GC2145 driver uses the sensor's subsample mode: asking for SVGA makes it
+ * read the full 1600x1200 window and subsample 1/2, so the field of view is
+ * complete (VGA only reads a centred 1280x960 window and looks cropped). */
+#define FRAMESIZE_RAW FRAMESIZE_UXGA  // 1600x1200 = full sensor window
+#define FRAMESIZE_STREAM 640          // streamed out at 640x480
+#define FRAMESIZE_STREAM_H 480
+#define FB_COUNT_RAW 2  // two 3.8 MB YUV422 frames live in the 8 MB PSRAM
 
 /* Set size of fb_count */
 #define FB_COUNT 2

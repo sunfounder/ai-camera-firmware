@@ -85,11 +85,16 @@ The on-board sensor is a raw GC2145: it has no JPEG engine, so every frame is
 encoded in software by `esp_new_jpeg`. VGA YUV422 is 614 KB per frame and the
 encoder keeps up with only ~5 fps, so the board:
 
-1. captures the **full VGA window** - asking the GC2145 for a smaller sensor
-   window returns a cropped image, so the whole frame is captured first;
-2. downscales YUV422 2:1 in software (`camera_server_set_downscale`) to
-   320x240 - still full field of view, a quarter of the pixels to encode;
+1. captures **UXGA (1600x1200)**, the sensor's full window - the GC2145 driver
+   windows down for every smaller size (VGA keeps only a centred 1280x960
+   window, i.e. 80% of the field of view);
+2. rescales YUV422 in software to 640x480 (`camera_server_set_output_size`) -
+   the field of view is untouched, only the pixel count drops;
 3. encodes at quality 50 (`camera_server_set_jpeg_quality`).
+
+Two 3.8 MB frame buffers live in the 8 MB PSRAM; the occasional
+`cam_hal: EV-EOF-OVF` line is the DMA losing a frame when the encoder holds
+both buffers.
 
 Both settings are exposed as small setters in `camera_server.h`, so the profile
 can be tuned without touching the encoder itself.

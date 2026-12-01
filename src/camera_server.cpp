@@ -66,12 +66,11 @@ static uint32_t s_n = 0, s_t_last = 0;  // streaming fps diagnostics
 
 static uint8_t *s_scl = NULL;   // downscaled YUV422 buffer
 static size_t s_scl_cap = 0;
-static uint8_t s_downscale = 1;
+static int s_out_w = 0, s_out_h = 0;  // 0 = stream the frame as captured
 
-void camera_server_set_downscale(uint8_t f) {
-  if (f < 1) f = 1;
-  if (f > 4) f = 4;
-  s_downscale = f;
+void camera_server_set_output_size(int w, int h) {
+  s_out_w = w;
+  s_out_h = h;
 }
 
 void camera_server_set_jpeg_quality(uint8_t q) {
@@ -159,8 +158,8 @@ static const uint8_t *aligned_input(const uint8_t *in, size_t len) {
  * reduces the frame here instead. */
 static const uint8_t *downscale_yuv422(const camera_fb_t *frame, int *ow,
                                        int *oh, size_t *olen) {
-  int w = frame->width / s_downscale;
-  int h = frame->height / s_downscale;
+  int w = s_out_w;
+  int h = s_out_h;
   *ow = w;
   *oh = h;
   size_t need = (size_t)w * h * 2;
@@ -180,12 +179,13 @@ static const uint8_t *downscale_yuv422(const camera_fb_t *frame, int *ow,
   *olen = need;
   const uint8_t *src = frame->buf;
   for (int y = 0; y < h; y++) {
-    const uint8_t *srow = src + (size_t)(y * s_downscale) * frame->width * 2;
+    int sy = (int)((long)y * frame->height / h);
+    const uint8_t *srow = src + (size_t)sy * frame->width * 2;
     uint8_t *drow = s_scl + (size_t)y * w * 2;
     // YUYV: Y0 U Y1 V - keep both chroma samples so the colours survive
     for (int x = 0; x < w; x += 2) {
-      int sx0 = x * s_downscale;
-      int sx1 = (x + 1) * s_downscale;
+      int sx0 = (int)((long)x * frame->width / w);
+      int sx1 = (int)((long)(x + 1) * frame->width / w);
       const uint8_t *p0 = srow + (size_t)(sx0 & ~1) * 2;
       const uint8_t *p1 = srow + (size_t)(sx1 & ~1) * 2;
       drow[x * 2] = p0[0];      // Y0
@@ -202,7 +202,9 @@ static int encode_frame(const camera_fb_t *frame, uint8_t **out) {
   const uint8_t *in;
   size_t in_len = frame->len;
   int ew = frame->width, eh = frame->height;
-  if (s_downscale > 1 && frame->format == PIXFORMAT_YUV422) {
+  if (s_out_w > 0 && s_out_h > 0 &&
+      (s_out_w != frame->width || s_out_h != frame->height) &&
+      frame->format == PIXFORMAT_YUV422) {
     in = downscale_yuv422(frame, &ew, &eh, &in_len);
   } else {
     in = aligned_input(frame->buf, frame->len);
