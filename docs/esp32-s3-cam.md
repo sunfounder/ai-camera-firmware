@@ -67,42 +67,40 @@ prebuilt archive matching the current chip (`lib/esp32` or `lib/esp32s3`).
 `include/camera.h`, `include/esp_jpeg_*.h`, `components/esp_new_jpeg/`,
 `scripts/link_esp_new_jpeg.py`.
 
-## O3403V10-B1 board (branch `feat/o3403v10-s3-cam`)
+## O3403V10-B1 board (env `sfs3cam`)
 
-The production S3 board replaces the old development board. Differences that
-matter to the firmware:
+SunFounder's production S3 camera board. Two S3 environments now exist:
 
-| Item | Old S3 board | O3403V10-B1 |
-| :-- | :-- | :-- |
-| Camera pins | see git history | XCLK 4, SIO 5/6, RST 7, PWDN 15, VSYNC 17, HREF 16, PCLK 42, D0-D7 38/40/41/39/10/9/8/18 |
-| Status LED / flash | 2 / none | IO2 / IO1 |
-| USB | UART bridge | USB-C on the native USB (IO19/IO20) |
-| Console | UART0 | USB CDC (`-DARDUINO_USB_CDC_ON_BOOT=1`) |
+| env | board |
+| :-- | :-- |
+| `esp32cam` | classic ESP32-CAM |
+| `esp32-s3-cam` | generic S3 dev board used for the first bring-up |
+| `sfs3cam` | O3403V10-B1 (SunFounder ESP32-S3 CAM) |
 
-### Streaming profile on this board
+Board differences live in `pins.h` (`SFS3CAM` vs `ESP32_S3_CAM`) plus the
+`sfs3cam` build flags: it is the only environment with
+`-DARDUINO_USB_CDC_ON_BOOT=1`, because the board has no UART bridge and both
+the console and flashing go through the native USB (IO19/IO20).
 
-The on-board sensor is a raw GC2145: it has no JPEG engine, so every frame is
-encoded in software by `esp_new_jpeg`. VGA YUV422 is 614 KB per frame and the
-encoder keeps up with only ~5 fps, so the board:
+Pin map: XCLK 4, SIOD 5, SIOC 6, RESET 7, PWDN 15, VSYNC 17, HREF 16, PCLK 42,
+D0-D7 38/40/41/39/10/9/8/18, status LED 2, flash LED 1.
 
-1. captures **UXGA (1600x1200)**, the sensor's full window - the GC2145 driver
-   windows down for every smaller size (VGA keeps only a centred 1280x960
-   window, i.e. 80% of the field of view);
-2. rescales YUV422 in software to 640x480 (`camera_server_set_output_size`) -
-   the field of view is untouched, only the pixel count drops;
-3. encodes at quality 50 (`camera_server_set_jpeg_quality`).
+### Stream pipeline (software JPEG, full field of view)
 
-Two 3.8 MB frame buffers live in the 8 MB PSRAM; the occasional
-`cam_hal: EV-EOF-OVF` line is the DMA losing a frame when the encoder holds
-both buffers.
+The on-board GC2145 has no JPEG engine, so frames are encoded in software:
 
-Both settings are exposed as small setters in `camera_server.h`, so the profile
-can be tuned without touching the encoder itself.
+1. capture **SVGA 800x600** - the driver subsamples the full 1600x1200 sensor
+   window instead of windowing it, so the field of view stays complete;
+2. rescale YUV422 to **320x240** in software (`camera_server_set_output_size`);
+3. encode with `esp_new_jpeg` at quality 50, **synchronously** in the HTTP task
+   (`task_enable = false`); the extra encoder task doubles the frame latency.
 
-### One code base, two environments
+Measured on the board: **~26 fps, 57 ms per encode, ~5 KB per frame**.
 
-`pio run -e esp32cam` still builds the classic ESP32-CAM firmware and
-`pio run -e s3cam` builds the S3 one. Board differences live behind
-`ESP32_S3_CAM` (`pins.h`, camera init in `main.cpp`, JPEG quality/downscale)
-and the `s3cam` build flags; the classic build keeps its sensor-JPEG path
-untouched.
+Two pitfalls cost a lot of time and are worth keeping in mind:
+
+- the HTTP server needs `config.stack_size = 16384`: the software encoder runs
+  in the HTTP task and a 4 KB stack crashes the chip as soon as a client
+  connects;
+- capturing 800x600 and encoding it directly is too slow (~4 fps); the
+  downscale step is what makes the stream smooth at 640x480 or 320x240.

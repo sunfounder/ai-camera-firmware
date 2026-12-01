@@ -61,27 +61,7 @@ static jpeg_enc_handle_t s_enc = NULL;
 static uint8_t *s_jpg = NULL;
 static size_t s_jpg_cap = 0;
 static int s_enc_w = 0, s_enc_h = 0;
-static uint8_t s_jpeg_quality = 60;  // raised/lowered by the board bring-up code
 static uint32_t s_n = 0, s_t_last = 0;  // streaming fps diagnostics
-
-static uint8_t *s_scl = NULL;   // downscaled YUV422 buffer
-static size_t s_scl_cap = 0;
-static int s_out_w = 0, s_out_h = 0;  // 0 = stream the frame as captured
-
-void camera_server_set_output_size(int w, int h) {
-  s_out_w = w;
-  s_out_h = h;
-}
-
-void camera_server_set_jpeg_quality(uint8_t q) {
-  if (q < 10) q = 10;
-  if (q > 90) q = 90;
-  s_jpeg_quality = q;
-  if (s_enc) {  // reopen on next frame so the new quality takes effect
-    jpeg_enc_close(s_enc);
-    s_enc = NULL;
-  }
-}
 
 static bool ensure_encoder(int w, int h) {
   if (s_enc && s_enc_w == w && s_enc_h == h) {
@@ -110,9 +90,11 @@ static bool ensure_encoder(int w, int h) {
   cfg.src_type = JPEG_PIXEL_FORMAT_RGB565_BE;  // classic ESP32: RGB565 from GC2145
 #endif
   cfg.subsampling = JPEG_SUBSAMPLE_420;
-  cfg.quality = s_jpeg_quality;
+  cfg.quality = 50;
 #if defined(ESP32_S3_CAM)
-  cfg.task_enable = true;
+  // Encode on the calling thread: the extra encoder task roughly doubles the
+  // per-frame latency on this board.
+  cfg.task_enable = false;
   cfg.hfm_task_priority = 5;
   cfg.hfm_task_core = 0;  // camera capture task lives on core 1
 #else
@@ -153,13 +135,20 @@ static const uint8_t *aligned_input(const uint8_t *in, size_t len) {
   return s_in;
 }
 
-/* Nearest-neighbour downscale of a YUV422 (YUYV) frame. The GC2145 reports
- * cropped images for smaller sensor windows, so the board captures VGA and
- * reduces the frame here instead. */
+/* ---- optional YUV422 downscale before encoding ---- */
+static uint8_t *s_scl = NULL;
+static size_t s_scl_cap = 0;
+static int s_out_w = 0, s_out_h = 0;  // 0 = encode the frame as captured
+
+void camera_server_set_output_size(int w, int h) {
+  s_out_w = w;
+  s_out_h = h;
+}
+
+/* Nearest-neighbour rescale of a YUYV frame; keeps the full field of view. */
 static const uint8_t *downscale_yuv422(const camera_fb_t *frame, int *ow,
                                        int *oh, size_t *olen) {
-  int w = s_out_w;
-  int h = s_out_h;
+  int w = s_out_w, h = s_out_h;
   *ow = w;
   *oh = h;
   size_t need = (size_t)w * h * 2;
@@ -182,16 +171,15 @@ static const uint8_t *downscale_yuv422(const camera_fb_t *frame, int *ow,
     int sy = (int)((long)y * frame->height / h);
     const uint8_t *srow = src + (size_t)sy * frame->width * 2;
     uint8_t *drow = s_scl + (size_t)y * w * 2;
-    // YUYV: Y0 U Y1 V - keep both chroma samples so the colours survive
     for (int x = 0; x < w; x += 2) {
-      int sx0 = (int)((long)x * frame->width / w);
-      int sx1 = (int)((long)(x + 1) * frame->width / w);
-      const uint8_t *p0 = srow + (size_t)(sx0 & ~1) * 2;
-      const uint8_t *p1 = srow + (size_t)(sx1 & ~1) * 2;
-      drow[x * 2] = p0[0];      // Y0
-      drow[x * 2 + 1] = p0[1];  // U
-      drow[x * 2 + 2] = p1[2];  // Y1
-      drow[x * 2 + 3] = p1[3];  // V
+      int sx0 = (int)((long)x * frame->width / w) & ~1;
+      int sx1 = (int)((long)(x + 1) * frame->width / w) & ~1;
+      const uint8_t *p0 = srow + (size_t)sx0 * 2;
+      const uint8_t *p1 = srow + (size_t)sx1 * 2;
+      drow[x * 2] = p0[0];
+      drow[x * 2 + 1] = p0[1];
+      drow[x * 2 + 2] = p1[2];
+      drow[x * 2 + 3] = p1[3];
     }
   }
   return s_scl;
@@ -202,9 +190,8 @@ static int encode_frame(const camera_fb_t *frame, uint8_t **out) {
   const uint8_t *in;
   size_t in_len = frame->len;
   int ew = frame->width, eh = frame->height;
-  if (s_out_w > 0 && s_out_h > 0 &&
-      (s_out_w != frame->width || s_out_h != frame->height) &&
-      frame->format == PIXFORMAT_YUV422) {
+  if (s_out_w > 0 && s_out_h > 0 && frame->format == PIXFORMAT_YUV422 &&
+      (s_out_w != frame->width || s_out_h != frame->height)) {
     in = downscale_yuv422(frame, &ew, &eh, &in_len);
   } else {
     in = aligned_input(frame->buf, frame->len);
@@ -321,7 +308,7 @@ static esp_err_t stream_handler(httpd_req_t *req) {
           _jpg_buf = jpg;
           _jpg_buf_len = (size_t)jpg_len;
           s_n++;
-          if (s_n % 30 == 0) {
+          if (s_n % 10 == 0) {
             uint32_t now = micros();
             float fps = (s_t_last == 0) ? 0.0f : 30.0f * 1e6f / (float)(now - s_t_last);
             s_t_last = now;
@@ -387,6 +374,9 @@ void register_httpd(const QueueHandle_t frame_i, const QueueHandle_t frame_o,
 
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.max_uri_handlers = 12;
+  // The software JPEG encoder runs inside the HTTP task on this board and needs
+  // a much bigger stack than the 4 KB default.
+  config.stack_size = 16384;
 
   httpd_uri_t capture_uri = {.uri = "/capture",
                              .method = HTTP_GET,

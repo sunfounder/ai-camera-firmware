@@ -130,7 +130,7 @@ esp_err_t register_camera(const pixformat_t pixel_fromat,
 #endif
 
   xQueueFrameO = frame_o;
-  xTaskCreatePinnedToCore(task_process_handler, TAG, 1 * 1024, NULL, 5,
+  xTaskCreatePinnedToCore(task_process_handler, TAG, 3 * 1024, NULL, 5,
                           &cameraTaskHandle, 1);
   return ESP_OK;
 }

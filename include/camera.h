@@ -10,7 +10,7 @@
 #include "settings.h"
 
 #if defined(ESP32_S3_CAM)
-#define XCLK_FREQ_HZ 20000000 // GC2145 needs a faster XCLK for a decent VGA rate
+#define XCLK_FREQ_HZ 20000000
 #else
 // #define XCLK_FREQ_HZ 20000000
 // #define XCLK_FREQ_HZ 15000000

@@ -218,10 +218,9 @@ String serialRead() {
   return buf;
 }
 
-static esp_err_t cameraStart(pixformat_t pixel_format, framesize_t frame_size,
-                            uint8_t fb_count = FB_COUNT) {
+static esp_err_t cameraStart(pixformat_t pixel_format, framesize_t frame_size) {
   return register_camera(
-      pixel_format, frame_size, fb_count, xQueueHttpFrame,
+      pixel_format, frame_size, FB_COUNT, xQueueHttpFrame,
       settingsGetCameraVerticalFlip(), settingsGetCameraHorizontalMirror(),
       CAMERA_PIN_Y2, CAMERA_PIN_Y3, CAMERA_PIN_Y4, CAMERA_PIN_Y5, CAMERA_PIN_Y6,
       CAMERA_PIN_Y7, CAMERA_PIN_Y8, CAMERA_PIN_Y9, CAMERA_PIN_XCLK,
@@ -237,14 +236,15 @@ void cameraInit() {
   }
   xQueueHttpFrame = xQueueCreate(2, 2 * sizeof(camera_fb_t *));
 #if defined(ESP32_S3_CAM)
-  // The S3 board captures YUV422 and lets esp_new_jpeg encode it: a raw sensor
-  // such as the GC2145 has no JPEG engine of its own. Capture the full VGA
-  // window (smaller sensor windows come out cropped on the GC2145) and
-  // downscale in software before encoding - the encoder is the bottleneck, so
-  // a half-size frame is both correct and quicker.
-  camera_server_set_jpeg_quality(50);
-  camera_server_set_output_size(FRAMESIZE_STREAM, FRAMESIZE_STREAM_H);
-  esp_err_t err = cameraStart(PIXFORMAT_YUV422, FRAMESIZE_RAW, FB_COUNT_RAW);
+  // GC2145 and other raw sensors have no JPEG engine: capture YUV422 and let
+  // esp_new_jpeg encode it in camera_server.cpp.
+#if defined(SFS3CAM)
+  // O3403V10-B1: SVGA keeps the full 1600x1200 sensor window (the driver
+  // subsamples 1/2 instead of windowing), so the field of view is complete.
+  esp_err_t err = cameraStart(PIXFORMAT_YUV422, FRAMESIZE_SVGA);
+#else
+  esp_err_t err = cameraStart(PIXFORMAT_YUV422, FRAMESIZE);
+#endif
 #else
   // The classic ESP32 only supports sensors with a built-in JPEG engine
   // (OV2640 / OV3660 / OV5640): they stream JPEG straight from the sensor.
@@ -275,6 +275,11 @@ void cameraInit() {
     error("camera init failed");
     return;
   }
+#if defined(SFS3CAM)
+  // Capture the full SVGA field of view but stream it at 640x480: the software
+  // encoder is the bottleneck, so the frame is rescaled before encoding.
+  camera_server_set_output_size(320, 240);
+#endif
   sensor_t *s = esp_camera_sensor_get();
   uint16_t pid = s ? s->id.PID : 0;
   info("sensor pid: 0x", String(pid, HEX));
