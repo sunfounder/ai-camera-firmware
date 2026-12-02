@@ -29,9 +29,15 @@ static void task_process_handler(void *arg) {
       // xQueueOverwrite(xQueueFrameO, &frame);
     } else {
       consecutive_null++;
+#if defined(ESP32_S3_CAM)
+      // On the S3 the frame buffers are also held by the software JPEG path,
+      // so "no free frame buffer" is normal back-pressure, not a fault.
+      (void)consecutive_null;
+#else
       if (consecutive_null >= FRAME_ERROR_THRESHOLD) {
         camera_frame_error = true;
       }
+#endif
       vTaskDelay(pdMS_TO_TICKS(50)); // avoid tight loop on error
     }
   }
