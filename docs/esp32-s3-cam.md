@@ -1,7 +1,8 @@
-# ESP32-S3 CAM support (branch `feat/s3-esp-new-jpeg`)
+# ESP32-S3 CAM support (branch `feat/o3403v10-s3-cam`)
 
-Status: **experimental, not released**. Based on 1.5.4 (`main` @ d8fc8d3); the
-version string is intentionally left at 1.5.4 until the S3 side is validated.
+Based on 1.5.5 (merged from `fix/ov3660-power-reset-timing`). The SunFounder
+O3403V10-B1 board is validated (stream + SD + WiFi), the generic S3 dev board
+still uses this same code path.
 
 ## What this branch adds
 
