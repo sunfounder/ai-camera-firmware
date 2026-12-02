@@ -14,10 +14,15 @@ volatile bool camera_frame_error = false;
 static void task_process_handler(void *arg) {
   uint32_t n = 0, t_last = 0;
   uint8_t consecutive_null = 0;
+  uint32_t last_frame_ms = millis();
   while (true) {
     camera_fb_t *frame = esp_camera_fb_get();
     if (frame) {
       consecutive_null = 0;
+      last_frame_ms = millis();
+      if (camera_frame_error) {
+        camera_frame_error = false;  // frames are back, drop the fault code
+      }
       n++;
       if (n % 30 == 0) {
         uint32_t now = micros();
@@ -30,9 +35,12 @@ static void task_process_handler(void *arg) {
     } else {
       consecutive_null++;
 #if defined(ESP32_S3_CAM)
-      // On the S3 the frame buffers are also held by the software JPEG path,
-      // so "no free frame buffer" is normal back-pressure, not a fault.
-      (void)consecutive_null;
+      // The S3 frame buffers are also held by the software JPEG path, so a few
+      // empty polls are normal back-pressure. Only a real stall (no frame at
+      // all for 3 s) is reported as a capture fault.
+      if (millis() - last_frame_ms > 3000) {
+        camera_frame_error = true;
+      }
 #else
       if (consecutive_null >= FRAME_ERROR_THRESHOLD) {
         camera_frame_error = true;
