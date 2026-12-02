@@ -19,7 +19,29 @@
 #define CAMERA_PIN_FLASH 4
 #define CAMERA_PIN_LED 33
 
+#elif defined(SFS3CAM)
+/* SunFounder O3403V10-B1 (ESP32-S3-WROOM-1-N16R8) */
+#define CAMERA_PIN_PWDN 15
+#define CAMERA_PIN_RESET 7
+#define CAMERA_PIN_XCLK 4
+#define CAMERA_PIN_SIOD 5
+#define CAMERA_PIN_SIOC 6
+#define CAMERA_PIN_VSYNC 17
+#define CAMERA_PIN_HREF 16
+#define CAMERA_PIN_PCLK 42
+#define CAMERA_PIN_Y2 38
+#define CAMERA_PIN_Y3 40
+#define CAMERA_PIN_Y4 41
+#define CAMERA_PIN_Y5 39
+#define CAMERA_PIN_Y6 10
+#define CAMERA_PIN_Y7 9
+#define CAMERA_PIN_Y8 8
+#define CAMERA_PIN_Y9 18
+#define CAMERA_PIN_LED 2
+#define CAMERA_PIN_FLASH 1
+
 #elif defined(ESP32_S3_CAM)
+/* Generic ESP32-S3 CAM dev board used during bring-up */
 #define CAMERA_PIN_PWDN -1
 #define CAMERA_PIN_RESET -1
 #define CAMERA_PIN_XCLK 15
@@ -36,7 +58,6 @@
 #define CAMERA_PIN_Y7 18
 #define CAMERA_PIN_Y8 17
 #define CAMERA_PIN_Y9 16
-
 #define CAMERA_PIN_LED 2
 #define CAMERA_PIN_FLASH -1
 

@@ -19,7 +19,7 @@
   Website: http://www.sunfounder.com
            https://docs.sunfounder.com
  *******************************************************************/
-#define VERSION "1.5.4"
+#define VERSION "1.5.5"
 
 #include "camera.h"
 #include "camera_server.h"
@@ -35,9 +35,10 @@
 #include "log.h"
 // https://github.com/espressif/arduino-esp32/blob/master/libraries/ESP32/examples/ResetReason/ResetReason.ino
 
-/* Select development board */
+/* Select development board: ESP32-CAM (default) or ESP32-S3 CAM (-DESP32_S3_CAM) */
+#if !defined(ESP32_CAM) && !defined(ESP32_S3_CAM)
 #define ESP32_CAM
-// #define ESP32_S3_CAM
+#endif
 #include "pins.h" // after define development board
 
 /* ----------------------- Configuration -------------------------------- */
@@ -94,10 +95,12 @@ void setup() {
 
   // WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0); // disable brownout detector
 
-  ledBegin(CAMERA_PIN_LED);          // init status_led
-  LED_STATUS_DISCONNECTED();         // turn on status_led
+  ledBegin(CAMERA_PIN_LED);  // init status_led
+  LED_STATUS_DISCONNECTED(); // turn on status_led
+#if CAMERA_PIN_FLASH >= 0
   pinMode(CAMERA_PIN_FLASH, OUTPUT); // init flash lamp
   digitalWrite(CAMERA_PIN_FLASH, 0); // 0:turn off flash lamp
+#endif
 
   wifiConnectAp(settingsGetApSsid(), settingsGetApPassword(),
                 settingsGetApChannel());
@@ -128,6 +131,11 @@ void wsServerCameraHandler() {
     log_i("Free heap: %d", ESP.getFreeHeap());
     log_i("Total PSRAM: %d", ESP.getPsramSize());
     log_i("Free PSRAM: %d", ESP.getFreePsram());
+  }
+
+  /* Check for frame capture errors during operation */
+  if (camera_frame_error) {
+    LED_STATUS_CODE(LED_ERR_FRAME_CAPTURE);
   }
 }
 
@@ -215,16 +223,104 @@ String serialRead() {
   return buf;
 }
 
+static bool cameraUnsupported = false;
+
 void cameraInit() {
+  if (cameraUnsupported) {
+    return;  // already reported once, do not retry on every loop
+  }
+
+  // Retry cooldown: wait 5s between attempts so the LED error code is visible
+  static uint32_t last_attempt = 0;
+  uint32_t now = millis();
+  if (now - last_attempt < 5000) {
+    return;
+  }
+  last_attempt = now;
+
   xQueueHttpFrame = xQueueCreate(2, 2 * sizeof(camera_fb_t *));
-  pixformat_t pixel_format = PIXFORMAT_JPEG;
-  register_camera(
-      pixel_format, FRAMESIZE, FB_COUNT, xQueueHttpFrame,
-      settingsGetCameraVerticalFlip(), settingsGetCameraHorizontalMirror(),
-      CAMERA_PIN_Y2, CAMERA_PIN_Y3, CAMERA_PIN_Y4, CAMERA_PIN_Y5, CAMERA_PIN_Y6,
-      CAMERA_PIN_Y7, CAMERA_PIN_Y8, CAMERA_PIN_Y9, CAMERA_PIN_XCLK,
-      CAMERA_PIN_PCLK, CAMERA_PIN_VSYNC, CAMERA_PIN_HREF, CAMERA_PIN_SIOD,
-      CAMERA_PIN_SIOC, CAMERA_PIN_PWDN, CAMERA_PIN_RESET);
+
+#if defined(ESP32_S3_CAM)
+  // GC2145 and other raw sensors have no JPEG engine: capture YUV422 and let
+  // esp_new_jpeg encode it in camera_server.cpp.
+#if defined(SFS3CAM)
+  // O3403V10-B1: SVGA keeps the full 1600x1200 sensor window (the driver
+  // subsamples 1/2 instead of windowing), so the field of view is complete.
+  pixformat_t pixel_format = PIXFORMAT_YUV422;
+  framesize_t frame_size = FRAMESIZE_SVGA;
+#else
+  pixformat_t pixel_format = PIXFORMAT_YUV422;
+  framesize_t frame_size = FRAMESIZE;
+#endif
+  esp_err_t err =
+      register_camera(pixel_format, frame_size, FB_COUNT, xQueueHttpFrame,
+                      settingsGetCameraVerticalFlip(),
+                      settingsGetCameraHorizontalMirror(), CAMERA_PIN_Y2,
+                      CAMERA_PIN_Y3, CAMERA_PIN_Y4, CAMERA_PIN_Y5,
+                      CAMERA_PIN_Y6, CAMERA_PIN_Y7, CAMERA_PIN_Y8,
+                      CAMERA_PIN_Y9, CAMERA_PIN_XCLK, CAMERA_PIN_PCLK,
+                      CAMERA_PIN_VSYNC, CAMERA_PIN_HREF, CAMERA_PIN_SIOD,
+                      CAMERA_PIN_SIOC, CAMERA_PIN_PWDN, CAMERA_PIN_RESET);
+#else
+  // The classic ESP32 only supports sensors with a built-in JPEG engine
+  // (OV2640 / OV3660 / OV5640): they stream JPEG straight from the sensor.
+  esp_err_t err =
+      register_camera(PIXFORMAT_JPEG, FRAMESIZE, FB_COUNT, xQueueHttpFrame,
+                      settingsGetCameraVerticalFlip(),
+                      settingsGetCameraHorizontalMirror(), CAMERA_PIN_Y2,
+                      CAMERA_PIN_Y3, CAMERA_PIN_Y4, CAMERA_PIN_Y5,
+                      CAMERA_PIN_Y6, CAMERA_PIN_Y7, CAMERA_PIN_Y8,
+                      CAMERA_PIN_Y9, CAMERA_PIN_XCLK, CAMERA_PIN_PCLK,
+                      CAMERA_PIN_VSYNC, CAMERA_PIN_HREF, CAMERA_PIN_SIOD,
+                      CAMERA_PIN_SIOC, CAMERA_PIN_PWDN, CAMERA_PIN_RESET);
+  if (err != ESP_OK) {
+    // Raw sensor (e.g. GC2145). Probe once so the log can name it, then refuse
+    // to stream: software JPEG encoding on the classic ESP32 panics in the
+    // PSRAM frame-buffer path.
+    esp_camera_deinit();
+    sensor_t *probe = NULL;
+    esp_err_t perr =
+        register_camera(PIXFORMAT_RGB565, FRAMESIZE_QVGA, FB_COUNT,
+                        xQueueHttpFrame, settingsGetCameraVerticalFlip(),
+                        settingsGetCameraHorizontalMirror(), CAMERA_PIN_Y2,
+                        CAMERA_PIN_Y3, CAMERA_PIN_Y4, CAMERA_PIN_Y5,
+                        CAMERA_PIN_Y6, CAMERA_PIN_Y7, CAMERA_PIN_Y8,
+                        CAMERA_PIN_Y9, CAMERA_PIN_XCLK, CAMERA_PIN_PCLK,
+                        CAMERA_PIN_VSYNC, CAMERA_PIN_HREF, CAMERA_PIN_SIOD,
+                        CAMERA_PIN_SIOC, CAMERA_PIN_PWDN, CAMERA_PIN_RESET);
+    if (perr == ESP_OK) {
+      probe = esp_camera_sensor_get();
+    }
+    uint16_t pid = probe ? probe->id.PID : 0;
+    esp_camera_deinit();
+    Serial.printf("[CAM_E] unsupported camera sensor pid=0x%04X\n", pid);
+    if (pid == 0x2145) {
+      error("GC2145 is not supported on the classic ESP32: use a JPEG sensor (OV2640/OV3660) or the ESP32-S3 board");
+    } else {
+      error("sensor has no JPEG engine: use a JPEG sensor (OV2640/OV3660) or the ESP32-S3 board");
+    }
+    LED_STATUS_ERROR();
+    cameraUnsupported = true;
+    return;
+  }
+#endif
+
+  if (err != ESP_OK) {
+    LED_STATUS_CODE(LED_ERR_CAMERA_NOT_FOUND);
+    error("camera init failed");
+    return;
+  }
+  LED_CLEAR_CODE(LED_ERR_CAMERA_NOT_FOUND);
+
+#if defined(SFS3CAM)
+  // Full-field-of-view capture, streamed at 240p: the software encoder is the
+  // bottleneck, so the frame is rescaled before encoding.
+  camera_server_set_output_size(320, 240);
+#endif
+
+  sensor_t *s = esp_camera_sensor_get();
+  uint16_t pid = s ? s->id.PID : 0;
+  info("sensor pid: 0x", String(pid, HEX));
   register_httpd(xQueueHttpFrame, NULL, true);
   isCameraStarted = true;
   log_i("Free PSRAM: %d", ESP.getFreePsram());

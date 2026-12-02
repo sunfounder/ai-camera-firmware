@@ -7,6 +7,9 @@
 #include "img_converters.h"
 #include "sdkconfig.h"
 
+#include "esp_heap_caps.h"
+#include "esp_jpeg_enc.h"
+
 #if defined(ARDUINO_ARCH_ESP32) && defined(CONFIG_ARDUHAL_ESP_LOG)
 #include "esp32-hal-log.h"
 #define TAG ""
@@ -23,11 +26,6 @@ static int8_t detection_enabled = 0;
 static int8_t recognition_enabled = 0;
 static int8_t is_enrolling = 0;
 
-typedef struct {
-  httpd_req_t *req;
-  size_t len;
-} jpg_chunking_t;
-
 #define PART_BOUNDARY "123456789000000000000987654321"
 static const char *_STREAM_CONTENT_TYPE =
     "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
@@ -40,6 +38,11 @@ httpd_handle_t stream_httpd = NULL;
 httpd_handle_t mjpg_httpd = NULL;
 httpd_handle_t camera_httpd = NULL;
 
+typedef struct {
+  httpd_req_t *req;
+  size_t len;
+} jpg_chunking_t;
+
 static size_t jpg_encode_stream(void *arg, size_t index, const void *data,
                                 size_t len) {
   jpg_chunking_t *j = (jpg_chunking_t *)arg;
@@ -51,6 +54,162 @@ static size_t jpg_encode_stream(void *arg, size_t index, const void *data,
   }
   j->len += len;
   return len;
+}
+
+/* ---- esp_new_jpeg encoder for raw sensors such as the GC2145 ---- */
+static jpeg_enc_handle_t s_enc = NULL;
+static uint8_t *s_jpg = NULL;
+static size_t s_jpg_cap = 0;
+static int s_enc_w = 0, s_enc_h = 0;
+static uint32_t s_n = 0, s_t_last = 0;  // streaming fps diagnostics
+
+static bool ensure_encoder(int w, int h) {
+  if (s_enc && s_enc_w == w && s_enc_h == h) {
+    return true;
+  }
+  if (s_enc) {
+    jpeg_enc_close(s_enc);
+    s_enc = NULL;
+  }
+  if (!s_jpg) {
+    s_jpg_cap = 256 * 1024;
+    s_jpg = (uint8_t *)heap_caps_aligned_alloc(16, s_jpg_cap, MALLOC_CAP_SPIRAM);
+    if (!s_jpg) {  // boards without PSRAM
+      s_jpg = (uint8_t *)heap_caps_aligned_alloc(16, s_jpg_cap, MALLOC_CAP_8BIT);
+    }
+  }
+  if (!s_jpg) {
+    return false;
+  }
+  jpeg_enc_config_t cfg = DEFAULT_JPEG_ENC_CONFIG();
+  cfg.width = w;
+  cfg.height = h;
+#if defined(ESP32_S3_CAM)
+  cfg.src_type = JPEG_PIXEL_FORMAT_YCbYCr;  // GC2145 YUV422 (YUYV)
+#else
+  cfg.src_type = JPEG_PIXEL_FORMAT_RGB565_BE;  // classic ESP32: RGB565 from GC2145
+#endif
+  cfg.subsampling = JPEG_SUBSAMPLE_420;
+  cfg.quality = 50;
+#if defined(ESP32_S3_CAM)
+  // Encode on the calling thread: the extra encoder task roughly doubles the
+  // per-frame latency on this board.
+  cfg.task_enable = false;
+  cfg.hfm_task_priority = 5;
+  cfg.hfm_task_core = 0;  // camera capture task lives on core 1
+#else
+  cfg.task_enable = false;  // extra encoder task is unstable on the classic ESP32
+#endif
+  if (jpeg_enc_open(&cfg, &s_enc) != JPEG_ERR_OK) {
+    s_enc = NULL;
+    return false;
+  }
+  s_enc_w = w;
+  s_enc_h = h;
+  ESP_LOGI(TAG, "esp_new_jpeg ready %dx%d", w, h);
+  return true;
+}
+
+/* Preallocated 16-byte aligned input buffer (reused every frame). */
+static uint8_t *s_in = NULL;
+static size_t s_in_cap = 0;
+
+static const uint8_t *aligned_input(const uint8_t *in, size_t len) {
+  if ((((uintptr_t)in) & 15) == 0) {
+    return in;
+  }
+  if (!s_in || s_in_cap < len) {
+    if (s_in) {
+      free(s_in);
+    }
+    s_in_cap = len;
+    s_in = (uint8_t *)heap_caps_aligned_alloc(16, s_in_cap, MALLOC_CAP_SPIRAM);
+    if (!s_in) {
+      s_in = (uint8_t *)heap_caps_aligned_alloc(16, s_in_cap, MALLOC_CAP_8BIT);
+    }
+  }
+  if (!s_in) {
+    return NULL;
+  }
+  memcpy(s_in, in, len);
+  return s_in;
+}
+
+/* ---- optional YUV422 downscale before encoding ---- */
+static uint8_t *s_scl = NULL;
+static size_t s_scl_cap = 0;
+static int s_out_w = 0, s_out_h = 0;  // 0 = encode the frame as captured
+
+void camera_server_set_output_size(int w, int h) {
+  s_out_w = w;
+  s_out_h = h;
+}
+
+/* Nearest-neighbour rescale of a YUYV frame; keeps the full field of view. */
+static const uint8_t *downscale_yuv422(const camera_fb_t *frame, int *ow,
+                                       int *oh, size_t *olen) {
+  int w = s_out_w, h = s_out_h;
+  *ow = w;
+  *oh = h;
+  size_t need = (size_t)w * h * 2;
+  if (!s_scl || s_scl_cap < need) {
+    if (s_scl) {
+      free(s_scl);
+    }
+    s_scl_cap = need;
+    s_scl = (uint8_t *)heap_caps_aligned_alloc(16, s_scl_cap, MALLOC_CAP_SPIRAM);
+    if (!s_scl) {
+      s_scl = (uint8_t *)heap_caps_aligned_alloc(16, s_scl_cap, MALLOC_CAP_8BIT);
+    }
+  }
+  if (!s_scl) {
+    return NULL;
+  }
+  *olen = need;
+  const uint8_t *src = frame->buf;
+  for (int y = 0; y < h; y++) {
+    int sy = (int)((long)y * frame->height / h);
+    const uint8_t *srow = src + (size_t)sy * frame->width * 2;
+    uint8_t *drow = s_scl + (size_t)y * w * 2;
+    for (int x = 0; x < w; x += 2) {
+      int sx0 = (int)((long)x * frame->width / w) & ~1;
+      int sx1 = (int)((long)(x + 1) * frame->width / w) & ~1;
+      const uint8_t *p0 = srow + (size_t)sx0 * 2;
+      const uint8_t *p1 = srow + (size_t)sx1 * 2;
+      drow[x * 2] = p0[0];
+      drow[x * 2 + 1] = p0[1];
+      drow[x * 2 + 2] = p1[2];
+      drow[x * 2 + 3] = p1[3];
+    }
+  }
+  return s_scl;
+}
+
+/* Encodes one non-JPEG frame; returns JPEG length or -1 on failure. */
+static int encode_frame(const camera_fb_t *frame, uint8_t **out) {
+  const uint8_t *in;
+  size_t in_len = frame->len;
+  int ew = frame->width, eh = frame->height;
+  if (s_out_w > 0 && s_out_h > 0 && frame->format == PIXFORMAT_YUV422 &&
+      (s_out_w != frame->width || s_out_h != frame->height)) {
+    in = downscale_yuv422(frame, &ew, &eh, &in_len);
+  } else {
+    in = aligned_input(frame->buf, frame->len);
+  }
+  if (!in) {
+    return -1;
+  }
+  if (!ensure_encoder(ew, eh)) {
+    return -1;
+  }
+  int out_len = 0;
+  jpeg_error_t err = jpeg_enc_process(s_enc, in, in_len, s_jpg,
+                                      (int)s_jpg_cap, &out_len);
+  if (err != JPEG_ERR_OK) {
+    return -1;
+  }
+  *out = s_jpg;
+  return out_len;
 }
 
 static esp_err_t capture_handler(httpd_req_t *req) {
@@ -72,13 +231,28 @@ static esp_err_t capture_handler(httpd_req_t *req) {
     if (frame->format == PIXFORMAT_JPEG) {
       // fb_len = frame->len;
       res = httpd_resp_send(req, (const char *)frame->buf, frame->len);
-    } else {
+    }
+#if defined(ESP32_S3_CAM)
+    else {
+      uint8_t *jpg = NULL;
+      int jpg_len = encode_frame(frame, &jpg);
+      if (jpg_len > 0) {
+        res = httpd_resp_send(req, (const char *)jpg, jpg_len);
+      } else {
+        ESP_LOGE(TAG, "JPEG encode failed");
+        res = ESP_FAIL;
+      }
+    }
+#else
+    else {
+      // The prebuilt esp_new_jpeg archive is unstable on the classic ESP32, so
+      // keep using esp32-camera's own encoder there.
       jpg_chunking_t jchunk = {req, 0};
       res = frame2jpg_cb(frame, 80, jpg_encode_stream, &jchunk) ? ESP_OK
                                                                 : ESP_FAIL;
       httpd_resp_send_chunk(req, NULL, 0);
-      // fb_len = jchunk.len;
     }
+#endif
 
     if (xQueueFrameO) {
       xQueueSend(xQueueFrameO, &frame, portMAX_DELAY);
@@ -120,10 +294,36 @@ static esp_err_t stream_handler(httpd_req_t *req) {
       if (frame->format == PIXFORMAT_JPEG) {
         _jpg_buf = frame->buf;
         _jpg_buf_len = frame->len;
-      } else if (!frame2jpg(frame, 80, &_jpg_buf, &_jpg_buf_len)) {
+      }
+#if defined(ESP32_S3_CAM)
+      else {
+        uint8_t *jpg = NULL;
+        int t0 = (int)micros();
+        int jpg_len = encode_frame(frame, &jpg);
+        int enc_us = (int)micros() - t0;
+        if (jpg_len <= 0) {
+          ESP_LOGE(TAG, "JPEG encode failed");
+          res = ESP_FAIL;
+        } else {
+          _jpg_buf = jpg;
+          _jpg_buf_len = (size_t)jpg_len;
+          s_n++;
+          if (s_n % 10 == 0) {
+            uint32_t now = micros();
+            float fps = (s_t_last == 0) ? 0.0f : 30.0f * 1e6f / (float)(now - s_t_last);
+            s_t_last = now;
+            Serial.printf("[STAT] fps=%.1f enc=%dms jpg=%u\n", fps,
+                          enc_us / 1000, (unsigned)jpg_len);
+          }
+        }
+      }
+#else
+      else if (!frame2jpg(frame, 80, &_jpg_buf, &_jpg_buf_len)) {
+        // Stable path on the classic ESP32: esp32-camera's own encoder.
         ESP_LOGE(TAG, "JPEG compression failed");
         res = ESP_FAIL;
       }
+#endif
     } else {
       res = ESP_FAIL;
     }
@@ -143,10 +343,12 @@ static esp_err_t stream_handler(httpd_req_t *req) {
       res = httpd_resp_send_chunk(req, (const char *)_jpg_buf, _jpg_buf_len);
     }
 
+#if !defined(ESP32_S3_CAM)
     if (frame->format != PIXFORMAT_JPEG) {
       free(_jpg_buf);
       _jpg_buf = NULL;
     }
+#endif
 
     if (xQueueFrameO) {
       xQueueSend(xQueueFrameO, &frame, portMAX_DELAY);
@@ -172,6 +374,9 @@ void register_httpd(const QueueHandle_t frame_i, const QueueHandle_t frame_o,
 
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.max_uri_handlers = 12;
+  // The software JPEG encoder runs inside the HTTP task on this board and needs
+  // a much bigger stack than the 4 KB default.
+  config.stack_size = 16384;
 
   httpd_uri_t capture_uri = {.uri = "/capture",
                              .method = HTTP_GET,

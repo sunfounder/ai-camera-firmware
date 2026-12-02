@@ -9,11 +9,15 @@
 
 #include "settings.h"
 
+#if defined(ESP32_S3_CAM)
+#define XCLK_FREQ_HZ 20000000
+#else
 // #define XCLK_FREQ_HZ 20000000
 // #define XCLK_FREQ_HZ 15000000
 #define XCLK_FREQ_HZ                                                           \
   12000000 // The test found that the lower the frequency, the faster the frame
            // rate
+#endif
 
 // #define JPEG_QUALITY 4 // The lower the value, the higher the quality
 #define JPEG_QUALITY 10
@@ -58,14 +62,18 @@
  * one, then each frame will be acquired (double speed)
  */
 
-void register_camera(const pixformat_t pixel_fromat,
-                     const framesize_t frame_size, const uint8_t fb_count,
-                     const QueueHandle_t frame_o, const int vflip,
-                     const int hflip, const int d0, const int d1, const int d2,
-                     const int d3, const int d4, const int d5, const int d6,
-                     const int d7, const int xclk, const int pclk,
-                     const int vsync, const int href, const int sda,
-                     const int scl, const int pwdn, const int reset);
+esp_err_t register_camera(const pixformat_t pixel_fromat,
+                          const framesize_t frame_size, const uint8_t fb_count,
+                          const QueueHandle_t frame_o, const int vflip,
+                          const int hflip, const int d0, const int d1,
+                          const int d2, const int d3, const int d4,
+                          const int d5, const int d6, const int d7,
+                          const int xclk, const int pclk, const int vsync,
+                          const int href, const int sda, const int scl,
+                          const int pwdn, const int reset);
+
+/* Non-zero if consecutive frame capture failures detected */
+extern volatile bool camera_frame_error;
 
 /**
  * @brief Stop camera frame-grab task and deinitialize camera.
