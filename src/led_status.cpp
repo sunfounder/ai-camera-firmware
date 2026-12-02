@@ -36,6 +36,10 @@ void ledSetState(uint8_t state) {
 void ledSetError(uint8_t error) {
   uint8_t prev = led_error_flags;
   led_error_flags |= error;
+  if (led_error_flags != prev) {
+    Serial.printf("[LED] error code 0x%02X (flags=0x%02X)\n", error,
+                  led_error_flags);
+  }
   // Only restart blink machine if new error bits were added.
   // Repeatedly setting the same error (e.g. during retry loop)
   // must NOT reset the blink state, or the LED stays stuck ON.
@@ -48,6 +52,8 @@ void ledSetError(uint8_t error) {
 
 void ledClearError(uint8_t error) {
   led_error_flags &= ~error;
+  Serial.printf("[LED] error 0x%02X cleared (flags=0x%02X)\n", error,
+                led_error_flags);
   if (led_error_flags == 0) {
     led_code_phase = 0; // reset blink machine
   }

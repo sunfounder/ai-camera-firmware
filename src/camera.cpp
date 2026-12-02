@@ -22,6 +22,7 @@ static void task_process_handler(void *arg) {
       last_frame_ms = millis();
       if (camera_frame_error) {
         camera_frame_error = false;  // frames are back, drop the fault code
+        Serial.println("[CAP] frames resumed, capture fault cleared");
       }
       n++;
       if (n % 30 == 0) {
@@ -35,12 +36,11 @@ static void task_process_handler(void *arg) {
     } else {
       consecutive_null++;
 #if defined(ESP32_S3_CAM)
-      // The S3 frame buffers are also held by the software JPEG path, so a few
-      // empty polls are normal back-pressure. Only a real stall (no frame at
-      // all for 3 s) is reported as a capture fault.
-      if (millis() - last_frame_ms > 3000) {
-        camera_frame_error = true;
-      }
+      // On the S3 the frame buffers sit in the stream queue until a client
+      // consumes them, so "no free buffer" while idle is the normal state and
+      // cannot be told apart from a dead sensor here. A camera that fails to
+      // come up at all is already reported by cameraInit (3 blinks).
+      (void)last_frame_ms;
 #else
       if (consecutive_null >= FRAME_ERROR_THRESHOLD) {
         camera_frame_error = true;
